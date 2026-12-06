@@ -1,1 +1,9 @@
-{"name":"mahami","version":"1.0.0","private":true,"type":"module","scripts":{"build":"mkdir -p public && cp index.html public/index.html","test":"node --test test.mjs"},"dependencies":{"@netlify/blobs":"^10.0.0"},"engines":{"node":">=22"}}
+{
+  "name": "mahami",
+  "version": "2.0.0",
+  "private": true,
+  "description": "مهامي — لستة مهام عربية (RTL) مع تسجيل دخول وحفظ لكل حساب",
+  "scripts": {
+    "serve": "python3 -m http.server 8080"
+  }
+}

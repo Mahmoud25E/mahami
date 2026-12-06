@@ -1,4 +1,4 @@
 node_modules/
 .netlify/
-public/
+.firebase/
 .DS_Store

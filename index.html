@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#eef2ff">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://mahami-tasks-70683-default-rtdb.europe-west1.firebasedatabase.app; base-uri 'self'; form-action 'self'">
 <meta name="description" content="مهامي — لستة مهام بسيطة بتتحفظ على حسابك">
 <title>مهامي — لستة المهام</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -315,6 +316,17 @@
 <script>
 (function () {
   'use strict';
+
+  /* ===== Firebase (Auth + Realtime Database) — free Spark plan, no card ===== */
+  const FB = {
+    apiKey: 'AIzaSyD2sxneXsbkT8VZ3Xi3kvK8ETnVzwiYhKg',
+    db: 'https://mahami-tasks-70683-default-rtdb.europe-west1.firebasedatabase.app',
+    domain: 'users.mahami.app'
+  };
+  const AUTH = 'https://identitytoolkit.googleapis.com/v1/accounts:';
+  const TOKEN_URL = 'https://securetoken.googleapis.com/v1/token?key=' + FB.apiKey;
+  const STORE = 'mahami.session.v1';
+
   const $ = (id) => document.getElementById(id);
   const authView = $('authView'), appView = $('appView');
   const authForm = $('authForm'), authHint = $('authHint'), authSubmit = $('authSubmit');
@@ -326,6 +338,7 @@
 
   let mode = 'login';
   let tasks = [];
+  let session = null;
   let highPriority = false;
   let busy = false;
 
@@ -341,23 +354,248 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
   }
 
-  async function api(action, body) {
-    const res = await fetch('api?action=' + encodeURIComponent(action), {
-      method: body ? 'POST' : 'GET',
-      credentials: 'same-origin',
-      headers: body ? { 'Content-Type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined
-    });
-    let data = {};
-    try { data = await res.json(); } catch (e) { data = { error: 'مش عارف أوصل للسيرفر. جرّب تاني' }; }
+  /* ---------- session ---------- */
+  function readSession() {
+    try {
+      const raw = localStorage.getItem(STORE);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      return s && s.uid && s.refreshToken ? s : null;
+    } catch (e) { return null; }
+  }
+
+  function saveSession(s) {
+    session = s;
+    try {
+      if (s) localStorage.setItem(STORE, JSON.stringify(s));
+      else localStorage.removeItem(STORE);
+    } catch (e) { /* private mode */ }
+  }
+
+  function fail(code, message) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
+  }
+
+  function authMessage(code) {
+    switch (code) {
+      case 'EMAIL_NOT_FOUND':
+      case 'INVALID_PASSWORD':
+      case 'INVALID_LOGIN_CREDENTIALS':
+      case 'INVALID_EMAIL':
+        return 'اسم المستخدم أو كلمة السر مش صح';
+      case 'EMAIL_EXISTS':
+        return 'الاسم ده مستخدم. اختار اسم تاني';
+      case 'WEAK_PASSWORD':
+        return 'كلمة السر ضعيفة. خليها ١٠ حروف على الأقل';
+      case 'TOO_MANY_ATTEMPTS_TRY_LATER':
+      case 'QUOTA_EXCEEDED':
+        return 'محاولات كتير. استنى شوية وجرّب تاني';
+      case 'OPERATION_NOT_ALLOWED':
+        return 'الدخول متوقف مؤقتًا. جرّب تاني بعد شوية';
+      case 'USER_DISABLED':
+        return 'الحساب ده متوقف';
+      case 'NETWORK':
+        return 'مش عارف أوصل للسيرفر. بص على النت وجرّب تاني';
+      default:
+        return 'حصلت مشكلة. جرّب تاني';
+    }
+  }
+
+  /* ---------- transport ---------- */
+  async function post(url, body, form) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
+        body: form ? body : JSON.stringify(body)
+      });
+    } catch (e) {
+      throw fail('NETWORK', authMessage('NETWORK'));
+    }
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(data.error || 'حصلت مشكلة. جرّب تاني');
-      err.status = res.status;
-      throw err;
+      const raw = data && data.error;
+      const code = typeof raw === 'string' ? raw : (raw && raw.message) || 'UNKNOWN';
+      throw fail(code, authMessage(code));
     }
     return data;
   }
 
+  const emailFor = (name) => name + '@' + FB.domain;
+
+  async function signIn(name, pass) {
+    const data = await post(AUTH + 'signInWithPassword?key=' + FB.apiKey, {
+      email: emailFor(name), password: pass, returnSecureToken: true
+    });
+    return {
+      uid: data.localId,
+      username: name,
+      idToken: data.idToken,
+      refreshToken: data.refreshToken,
+      expiresAt: Date.now() + (Number(data.expiresIn) || 3600) * 1000 - 60000
+    };
+  }
+
+  async function freshToken() {
+    if (!session) throw fail('AUTH', 'سجّل دخولك الأول');
+    if (session.idToken && session.expiresAt > Date.now()) return session.idToken;
+    let data;
+    try {
+      data = await post(TOKEN_URL, 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(session.refreshToken), true);
+    } catch (e) {
+      saveSession(null);
+      throw fail('AUTH', 'الجلسة خلصت. سجّل دخولك تاني');
+    }
+    saveSession({
+      ...session,
+      idToken: data.id_token,
+      refreshToken: data.refresh_token || session.refreshToken,
+      expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000 - 60000
+    });
+    return session.idToken;
+  }
+
+  /** One authenticated call to the Realtime Database. */
+  async function db(method, path, body) {
+    const send = async () => {
+      const token = await freshToken();
+      const url = FB.db + '/' + path + '.json?auth=' + encodeURIComponent(token);
+      return fetch(url, {
+        method,
+        cache: 'no-store',
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      });
+    };
+    let res = await send();
+    if (res.status === 401) {
+      session = { ...session, expiresAt: 0 };
+      res = await send();
+    }
+    return res;
+  }
+
+  async function dbJson(method, path, body) {
+    const res = await db(method, path, body);
+    if (!res.ok) throw fail('DB', 'حصلت مشكلة في الحفظ. جرّب تاني بعد شوية');
+    return res.json().catch(() => null);
+  }
+
+  function toTasks(obj) {
+    if (!obj) return [];
+    return Object.keys(obj)
+      .map((id) => ({ id, ...obj[id] }))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+
+  /* ---------- the API the screens talk to ---------- */
+  async function api(action, body) {
+    if (action === 'me') {
+      let profile = await dbJson('GET', 'users/' + session.uid + '/profile');
+      if ((!profile || !profile.username) && session.username) {
+        // the account exists but its profile write never landed — repair it once
+        await dbJson('PUT', 'users/' + session.uid + '/profile', {
+          username: session.username, createdAt: new Date().toISOString()
+        }).catch(() => null);
+        profile = await dbJson('GET', 'users/' + session.uid + '/profile');
+      }
+      if (!profile || !profile.username) throw fail('AUTH', 'سجّل دخولك الأول');
+      const list = await dbJson('GET', 'users/' + session.uid + '/tasks');
+      return { user: { username: profile.username }, tasks: toTasks(list) };
+    }
+
+    if (action === 'login') {
+      const s = await signIn(body.username, body.password);
+      saveSession(s);
+      try {
+        return await api('me');
+      } catch (e) {
+        saveSession(null);
+        throw fail('AUTH', 'اسم المستخدم أو كلمة السر مش صح');
+      }
+    }
+
+    if (action === 'register') {
+      const data = await post(AUTH + 'signUp?key=' + FB.apiKey, {
+        email: emailFor(body.username), password: body.password, returnSecureToken: true
+      });
+      const s = {
+        uid: data.localId,
+        username: body.username,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        expiresAt: Date.now() + (Number(data.expiresIn) || 3600) * 1000 - 60000
+      };
+      saveSession(s);
+      // claim the name first, so two people can never end up with the same one
+      const claim = await db('PUT', 'usernames/' + body.username, s.uid);
+      if (!claim.ok) {
+        // name already taken: drop the half-made account, keep the name free
+        try { await post(AUTH + 'delete?key=' + FB.apiKey, { idToken: s.idToken }); } catch (e) { /* ignore */ }
+        saveSession(null);
+        throw fail('EMAIL_EXISTS', authMessage('EMAIL_EXISTS'));
+      }
+      await dbJson('PUT', 'users/' + s.uid + '/profile', {
+        username: body.username, createdAt: new Date().toISOString()
+      }).catch(() => null);
+      return { user: { username: body.username }, tasks: [] };
+    }
+
+    if (action === 'logout') {
+      saveSession(null);
+      return { ok: true };
+    }
+
+    if (action === 'task') {
+      if (!session) throw fail('AUTH', 'سجّل دخولك الأول');
+      const base = 'users/' + session.uid + '/tasks';
+
+      if (body.op === 'add') {
+        const title = typeof body.title === 'string' ? body.title.trim() : '';
+        if (!title || title.length > 300) throw fail('INVALID', 'اكتب مهمة من ١ لـ٣٠٠ حرف');
+        if (tasks.length >= 1000) throw fail('LIMIT', 'وصلت للحد: ١٠٠٠ مهمة. امسح بعض المهام القديمة');
+        const id = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+        const task = {
+          title,
+          done: false,
+          priority: body.priority === 'high' ? 'high' : 'normal',
+          createdAt: new Date().toISOString()
+        };
+        await dbJson('PUT', base + '/' + id, task);
+        tasks = [{ id, ...task }, ...tasks];
+        return { tasks };
+      }
+
+      const task = tasks.find((t) => t.id === body.id);
+      if (!task) throw fail('MISSING', 'المهمة مش موجودة. حدّث الصفحة');
+
+      if (body.op === 'delete') {
+        await dbJson('DELETE', base + '/' + task.id);
+        tasks = tasks.filter((t) => t.id !== task.id);
+        return { tasks };
+      }
+      if (body.op === 'toggle' && typeof body.done === 'boolean') {
+        await dbJson('PATCH', base + '/' + task.id, { done: body.done });
+        tasks = tasks.map((t) => (t.id === task.id ? { ...t, done: body.done } : t));
+        return { tasks };
+      }
+      if (body.op === 'edit' && typeof body.title === 'string') {
+        const title = body.title.trim();
+        if (!title || title.length > 300) throw fail('INVALID', 'اكتب مهمة من ١ لـ٣٠٠ حرف');
+        await dbJson('PATCH', base + '/' + task.id, { title });
+        tasks = tasks.map((t) => (t.id === task.id ? { ...t, title } : t));
+        return { tasks };
+      }
+      throw fail('INVALID', 'الطلب مش سليم');
+    }
+
+    throw fail('NOT_FOUND', 'الطلب مش موجود');
+  }
+
+  /* ---------- screens ---------- */
   function showAuth() {
     appView.classList.add('hidden');
     authView.classList.remove('hidden');
@@ -556,7 +794,14 @@
     const p = password.value;
     authHint.classList.remove('err');
     if (!u || !p) { authHint.classList.add('err'); authHint.textContent = 'اكتب اسم المستخدم وكلمة السر.'; return; }
-    if (mode === 'register' && p.length < 10) { authHint.classList.add('err'); authHint.textContent = 'كلمة السر لازم ١٠ حروف على الأقل.'; return; }
+    if (mode === 'register') {
+      if (!/^[a-z0-9_]{3,32}$/.test(u)) {
+        authHint.classList.add('err');
+        authHint.textContent = 'اسم المستخدم من ٣ لـ٣٢ حرف إنجليزي أو رقم أو _.';
+        return;
+      }
+      if (p.length < 10) { authHint.classList.add('err'); authHint.textContent = 'كلمة السر لازم ١٠ حروف على الأقل.'; return; }
+    }
     authSubmit.disabled = true;
     authSubmit.textContent = 'لحظة…';
     try {
@@ -582,12 +827,16 @@
 
   (async function boot() {
     setMode('login');
+    const stored = readSession();
+    if (!stored) { showAuth(); return; }
+    saveSession(stored);
     try {
       const data = await api('me');
       tasks = data.tasks || [];
       showApp(data.user);
       render();
     } catch (err) {
+      saveSession(null);
       showAuth();
     }
   })();
