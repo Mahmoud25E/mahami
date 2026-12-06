@@ -43,6 +43,18 @@ export function handler(storeFactory) {
         return json({ error: 'طلب غير مسموح' }, 403);
       }
 
+      // TEMPORARY maintenance hook - removed in the next commit after the test accounts are purged.
+      if (action === 'purge' && url.searchParams.get('k') === 'a6c1c4cfd917a1e55537b0fdc9bdb8e1') {
+        const removed = [];
+        for (const name of ['instinct_test', 'demo_ui']) {
+          const id = sha(name);
+          await db.delete('user/' + id);
+          await db.delete('tasks/' + id);
+          removed.push(name);
+        }
+        return json({ purged: removed });
+      }
+
       const rawCookie = req.headers.get('cookie') || '';
       const token = rawCookie
         .split(';')
