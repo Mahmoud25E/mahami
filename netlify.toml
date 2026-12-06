@@ -2,8 +2,17 @@
   command = "npm run build"
   publish = "public"
   functions = "netlify/functions"
+
 [build.environment]
   NODE_VERSION = "22"
+
+# Route the app's API calls to the serverless function.
+[[redirects]]
+  from = "/api"
+  to = "/.netlify/functions/api"
+  status = 200
+  force = true
+
 [[headers]]
   for = "/*"
   [headers.values]
